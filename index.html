@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#b4462f">
+<title>Recipe Box</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.5 system-ui, sans-serif; background: #faf6f0; color: #2b2320; }
+  header { background: #b4462f; color: #fff; padding: 14px 16px; font-size: 22px; font-weight: 700; }
+  main { max-width: 640px; margin: 0 auto; padding: 14px; }
+  input, select, button { font: inherit; padding: 12px; border-radius: 10px; border: 1px solid #d9cfc4; background: #fff; color: inherit; width: 100%; }
+  button { background: #b4462f; color: #fff; border: 0; font-weight: 600; }
+  button.plain { background: #fff; color: #b4462f; border: 1px solid #d9cfc4; }
+  .row { display: flex; gap: 8px; margin-bottom: 10px; }
+  .row button { width: auto; white-space: nowrap; }
+  .chips { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; }
+  .chips button { width: auto; flex: none; padding: 8px 14px; border-radius: 99px; background: #fff; color: #2b2320; border: 1px solid #d9cfc4; font-weight: 500; }
+  .chips button.on { background: #2b2320; color: #fff; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; }
+  .card { background: #fff; border-radius: 14px; overflow: hidden; box-shadow: 0 1px 4px #0002; }
+  .card img, .noimg { width: 100%; aspect-ratio: 4/3; object-fit: cover; display: block; background: #eadfd2; }
+  .card div.t { padding: 8px 10px; font-weight: 600; line-height: 1.3; }
+  .card small { display: block; font-weight: 400; color: #7a6c63; }
+  .hero { width: 100%; border-radius: 14px; max-height: 320px; object-fit: cover; }
+  li { margin-bottom: 10px; }
+  .ing li { list-style: none; margin-left: -40px; padding: 8px 0; border-bottom: 1px solid #eadfd2; }
+  .ing li.done, .steps li.done { opacity: .4; text-decoration: line-through; }
+  #msg { position: fixed; left: 12px; right: 12px; bottom: 16px; background: #2b2320; color: #fff; padding: 14px; border-radius: 12px; display: none; }
+</style>
+</head>
+<body>
+<header>Recipe Box</header>
+<main id="app"></main>
+<div id="msg" role="status"></div>
+<script>
+const app = document.getElementById('app');
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+let recipes = store.get('recipes') || [];
+let cat = 'All', sub = 'All', query = '', open = null, timer;
+
+const CATS = ['Appetizer', 'Entrée', 'Side', 'Soup', 'Salad', 'Breakfast', 'Bread', 'Dessert', 'Sauce', 'Drinks'];
+const SUBS = ['Chicken', 'Turkey', 'Beef', 'Lamb', 'Pork', 'Fish & Seafood', 'Pasta', 'Vegetarian', 'Cake', 'Cookies & Bars', 'Pie & Tart', 'Frozen', 'Other'];
+
+// Build elements with text only, so nothing from a website can run as code.
+function el(tag, props, ...kids) {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids.filter(Boolean));
+  return n;
+}
+
+function say(text, stay) {
+  const m = document.getElementById('msg');
+  m.textContent = text;
+  m.style.display = 'block';
+  clearTimeout(timer);
+  if (!stay) timer = setTimeout(() => m.style.display = 'none', 5000);
+}
+
+async function api(body) {
+  const cfg = store.get('cfg');
+  const res = await fetch(cfg.api, { method: 'POST', body: JSON.stringify({ ...body, key: cfg.key }) });
+  const out = await res.json();
+  if (out.error) throw new Error(out.error);
+  return out;
+}
+
+async function load() {
+  try {
+    recipes = (await api({ action: 'list' })).recipes;
+    store.set('recipes', recipes);
+    render();
+  } catch (e) { say(e.message === 'Failed to fetch' ? 'Offline. Showing saved recipes.' : e.message); }
+}
+
+async function add(url) {
+  say('Saving recipe…', true);
+  try {
+    const out = await api({ action: 'add', url });
+    recipes = [out.recipe, ...recipes.filter(r => r.id !== out.recipe.id)];
+    store.set('recipes', recipes);
+    if (!open) history.pushState(null, '');
+    open = out.recipe.id;
+    render();
+    say(out.already ? 'You already saved this one.' : `Saved under ${out.recipe.category} → ${out.recipe.sub}`);
+  } catch (e) { say(e.message); }
+}
+
+function setupScreen() {
+  const url = el('input', { placeholder: 'Web app link (ends in /exec)' });
+  const key = el('input', { placeholder: 'Family code' });
+  const go = el('button', { textContent: 'Connect', onclick: () => {
+    if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url.value.trim())) return say('That link should end in /exec');
+    store.set('cfg', { api: url.value.trim(), key: key.value.trim() });
+    start();
+  } });
+  app.replaceChildren(el('p', { textContent: 'One-time setup' }), el('div', { className: 'row' }, url), el('div', { className: 'row' }, key), go);
+}
+
+function chips(names, current, pick) {
+  return el('div', { className: 'chips' }, ...names.map(n =>
+    el('button', { textContent: n, className: n === current ? 'on' : '', onclick: () => pick(n) })));
+}
+
+function cards() {
+  const q = query.toLowerCase();
+  const shown = recipes.filter(r => (cat === 'All' || r.category === cat) && (sub === 'All' || r.sub === sub) &&
+    (r.title + ' ' + r.ingredients.join(' ')).toLowerCase().includes(q));
+  if (!shown.length) return el('p', { textContent: recipes.length ? 'Nothing matches.' : 'No recipes yet. Share one from your browser, or paste a link above.' });
+  return el('div', { className: 'grid' }, ...shown.map(r =>
+    el('div', { className: 'card', onclick: () => { open = r.id; history.pushState(null, ''); render(); } },
+      r.image ? el('img', { src: r.image, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer' }) : el('div', { className: 'noimg' }),
+      el('div', { className: 't' }, r.title, el('small', { textContent: `${r.category} · ${r.sub}` })))));
+}
+
+function listScreen() {
+  const link = el('input', { type: 'url', placeholder: 'Paste a recipe link' });
+  const save = el('button', { textContent: 'Save', onclick: () => link.value && add(link.value.trim()) });
+  let grid = cards();
+  const search = el('input', { type: 'search', placeholder: 'Search name or ingredient', value: query,
+    oninput: e => { query = e.target.value; const next = cards(); grid.replaceWith(next); grid = next; } });
+  const used = CATS.filter(c => recipes.some(r => r.category === c));
+  const usedSubs = SUBS.filter(s => recipes.some(r => r.category === cat && r.sub === s));
+  app.replaceChildren(
+    el('div', { className: 'row' }, link, save),
+    el('div', { className: 'row' }, search),
+    chips(['All', ...used], cat, c => { cat = c; sub = 'All'; render(); }),
+    cat !== 'All' ? chips(['All', ...usedSubs], sub, s => { sub = s; render(); }) : '',
+    grid);
+}
+
+function recipeScreen(r) {
+  const pick = (names, value) => el('select', {}, ...names.map(n => el('option', { textContent: n, selected: n === value })));
+  const c = pick(CATS, r.category), s = pick(SUBS, r.sub);
+  c.onchange = s.onchange = async () => {
+    try {
+      await api({ action: 'move', id: r.id, category: c.value, sub: s.value });
+      r.category = c.value; r.sub = s.value;
+      store.set('recipes', recipes);
+      say('Moved.');
+    } catch (e) { say(e.message); render(); }
+  };
+  const tick = items => items.map(t => el('li', { textContent: t, onclick: e => e.target.classList.toggle('done') }));
+  const facts = [r.servings && 'Serves: ' + r.servings, r.prep && 'Prep: ' + r.prep, r.cook && 'Cook: ' + r.cook, r.total && 'Total: ' + r.total].filter(Boolean).join(' · ');
+  app.replaceChildren(
+    el('button', { className: 'plain', textContent: '← All recipes', onclick: () => history.back() }),
+    el('h2', { textContent: r.title }),
+    r.image ? el('img', { className: 'hero', src: r.image, alt: '', referrerPolicy: 'no-referrer' }) : '',
+    el('p', { textContent: facts }),
+    el('div', { className: 'row' }, c, s),
+    el('h3', { textContent: 'Ingredients' }), el('ul', { className: 'ing' }, ...tick(r.ingredients)),
+    el('h3', { textContent: 'Steps' }), el('ol', { className: 'steps' }, ...tick(r.steps)),
+    el('p', {}, el('a', { href: /^https?:\/\//i.test(r.url) ? r.url : '#', target: '_blank', rel: 'noopener', textContent: 'Original page' })),
+    el('button', { className: 'plain', textContent: 'Delete recipe', onclick: async () => {
+      if (!confirm('Delete "' + r.title + '"?')) return;
+      try {
+        await api({ action: 'remove', id: r.id });
+        recipes = recipes.filter(x => x.id !== r.id);
+        store.set('recipes', recipes);
+        history.back(); open = null; render();
+      } catch (e) { say(e.message); }
+    } }));
+  scrollTo(0, 0);
+}
+
+function render() {
+  const r = recipes.find(x => x.id === open);
+  r ? recipeScreen(r) : listScreen();
+}
+onpopstate = () => { open = null; render(); };
+
+// A link shared from another app arrives in the address. Android often puts it in "text".
+const params = new URLSearchParams(location.search);
+const shared = [params.get('url'), params.get('text'), params.get('title')].join(' ').match(/https?:\/\/\S+/);
+if (shared) store.set('pending', shared[0]);
+if (location.search) history.replaceState(null, '', location.pathname);
+
+function start() {
+  if (!store.get('cfg')) return setupScreen();
+  render();
+  const pending = store.get('pending');
+  store.set('pending', null);
+  load().then(() => pending && add(pending));
+}
+start();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
